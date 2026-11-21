@@ -2,16 +2,11 @@
     <body>
         <canvas id="webgpu_canvas" width="960" height="600"></canvas>
         <script type="module">
-            import { webgpu_recorder_download_data } from "../webgpu_recorder.js";
+            // Importing the recorder installs its Worker wrapper, which downloads the recording the
+            // worker posts back (webgpu_record_download / webgpu_record_download_binary).
+            import "../webgpu_recorder.js";
             const canvas = document.getElementById("webgpu_canvas");
             const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
-            worker.addEventListener("message", (ev) => {
-                switch (ev.data.type) {
-                    case "webgpu_record_data":
-                        webgpu_recorder_download_data(ev.data.data, ev.data.filename);
-                        break;
-                }
-            });
             const offscreenCanvas = canvas.transferControlToOffscreen();
 
             const devicePixelRatio = window.devicePixelRatio;

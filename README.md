@@ -116,8 +116,9 @@ new WebGPURecorder({
   (submit GPU work) are counted — non-rendering `requestAnimationFrame` ticks (idle loops) are
   skipped, so a capture is never an empty frame. May also be an **array** of indices to capture
   several frames in one session, e.g. `"recordFrame": [8, 20, 500]`. When more than one frame is
-  captured, each downloaded file is suffixed with its frame number (`${export}_8.html`,
-  `${export}_20.html`, ...). Recording stops after the last listed frame (unless `continuous` is
+  listed, the captured frames are merged into a single recording (one `${export}.html` / `.wgpu`):
+  the resource state is snapshotted at the first listed frame, and the captured frames replay in
+  sequence from it. Recording stops after the last listed frame (unless `continuous` is
   `true`). If omitted, the recorder tracks state and waits for a runtime trigger.
 
 Only the objects and data actually used by the captured frame are saved: unreachable objects and any
@@ -203,21 +204,23 @@ loading one and playing all frames as a looping animation, and `test/player.html
 
 Recording from a web worker rendering to an offscreen canvas requires a little more work, due to restrictions of web workers.
 
-When WebGPURecorder is run from a worker thread, instead of downloading the generated html, it will post a message back to the main thread with the data. The main thread can listen to the worker messages, and when it recieves the "webgpu_record_data" message, it can call the "webgpu_recorder_download_data" function to trigger the browser to download the generated html file.
+When WebGPURecorder is run from a worker thread it can't download files itself, so it posts the
+generated recording back to the main thread as a `webgpu_record_download` message (HTML output) or a
+`webgpu_record_download_binary` message (`.wgpu` output), each carrying `data` and `filename`.
+
+If the page imports `webgpu_recorder.js` before it creates the worker, the recorder's `Worker`
+wrapper handles these messages for you: it triggers the download and hides the recorder's messages
+from the page's own `message` listeners and `onmessage` handler. If the page doesn't load the
+recorder, listen for the messages yourself and save `data` (a string for HTML, an `ArrayBuffer` for
+`.wgpu`) under `filename`.
 
 #### Worker.html
 
 ```html
 <script type="module">
-    import { webgpu_recorder_download_data } from "webgpu_recorder.js";
+    // Importing the recorder on the page installs the Worker wrapper that downloads the recording.
+    import "webgpu_recorder.js";
     const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-    worker.addEventListener('message', (ev) => {
-        switch (ev.data.type) {
-            case "webgpu_record_data":
-                webgpu_recorder_download_data(ev.data.data, ev.data.filename);
-                break;
-        }
-    });
     // ...
 </script>
 ```

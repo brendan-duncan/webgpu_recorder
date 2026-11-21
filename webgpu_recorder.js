@@ -2,6 +2,31 @@ const _postMessage = self.postMessage;
 const _dispatchEvent = self.dispatchEvent;
 const _document = self.document;
 
+// Whether a message posted to/from a worker is a recorder control/data message rather than one of
+// the application's own messages.
+function _isRecorderMessage(data) {
+  return !!data && typeof data === "object" &&
+    (!!data.__webgpuRecorder ||
+     (typeof data.action === "string" && data.action.startsWith("webgpu_recorder_")) ||
+     data.type === "webgpu_record_download" || data.type === "webgpu_record_download_binary");
+}
+
+// In a worker, recorder messages (e.g. capture triggers forwarded from the page) arrive on the
+// worker's global scope. This listener is registered when the recorder module is evaluated, before
+// the worker's own code runs, so it can hand recorder messages to the recorder and stop them from
+// reaching the worker's own message handlers (addEventListener or onmessage).
+const _workerRecorderMessageHandlers = [];
+if (!_document && typeof self.addEventListener === "function") {
+  self.addEventListener("message", (event) => {
+    if (_isRecorderMessage(event.data)) {
+      event.stopImmediatePropagation();
+      for (const handler of _workerRecorderMessageHandlers) {
+        handler(event.data);
+      }
+    }
+  });
+}
+
 export function webgpu_recorder_download_data(data, filename) {
   try {
     const link = document.createElement("a");
@@ -32,6 +57,8 @@ export class WebGPURecorder {
     }
 
     options = options || {};
+    // The options as given, forwarded to child frames so they record with the same settings.
+    this._options = options;
     this.config = {
       maxFrameCount: Math.max((options.frames ?? 100) - 1, 1),
       exportName: options.export || "WebGPURecord",
@@ -84,8 +111,8 @@ export class WebGPURecorder {
     } else if (typeof _rf === "number") {
       this._captureTargetFrames.add(_rf);
     }
-    // When capturing more than one frame from config, each output file is suffixed with the frame
-    // number so the downloads don't collide.
+    // When capturing more than one frame, the captured frames are merged into a single recording
+    // that is exported after the last one (see _statefulFrameEnd).
     this._multiCapture = this._captureTargetFrames.size > 1;
     this._baseExportName = this.config.exportName;
     // True only while recording the commands of the target frame itself.
@@ -193,14 +220,8 @@ export class WebGPURecorder {
         if (iframes.length > 0) {
           for (const iframe of iframes) {
             iframe.addEventListener("load", () => {
-              iframe.contentWindow.dispatchEvent(new CustomEvent("__WebGPURecorder", { detail: {
-                __webgpuRecorder: true,
-                __webgpuRecorderPage: true,
-                __webgpuRecorderWorker: !_document,
-                frames: self.config.maxFrameCount,
-                export: self.config.exportName,
-                download: self.config.download,
-                action: "webgpu_recorder_start_recording" } }));
+              iframe.contentWindow.dispatchEvent(new CustomEvent("__WebGPURecorder", {
+                detail: self._childFrameStartMessage() }));
             });
           }
         }
@@ -222,14 +243,8 @@ export class WebGPURecorder {
           self._wrapCanvas(element);
         } else if (type === "iframe") {
           element.addEventListener("load", () => {
-            element.contentWindow.dispatchEvent(new CustomEvent("__WebGPURecorder", { detail: {
-              __webgpuRecorder: true,
-              __webgpuRecorderPage: true,
-              __webgpuRecorderWorker: !_document,
-              frames: self.config.maxFrameCount,
-              export: self.config.exportName,
-              download: self.config.download,
-              action: "webgpu_recorder_start_recording" } }));
+            element.contentWindow.dispatchEvent(new CustomEvent("__WebGPURecorder", {
+              detail: self._childFrameStartMessage() }));
           });
         }
         return element;
@@ -263,6 +278,26 @@ export class WebGPURecorder {
     }
   }
 
+  // The message sent to a child iframe to start recording it with the same options as this recorder.
+  _childFrameStartMessage() {
+    const o = this._options;
+    return {
+      __webgpuRecorder: true,
+      __webgpuRecorderPage: true,
+      __webgpuRecorderWorker: !_document,
+      action: "webgpu_recorder_start_recording",
+      frames: o.frames ?? 100,
+      export: this.config.exportName,
+      download: this.config.download,
+      removeUnusedResources: this.config.removeUnusedResources,
+      messageRecording: this.config.messageRecording,
+      recordMode: this.config.recordMode,
+      recordFrame: this.config.recordFrame,
+      continuous: this.config.continuous,
+      output: this.config.output
+    };
+  }
+
   // Listen for an external request to capture a frame. The message may carry a "frame" property
   // (an absolute rAF index); if omitted, the next frame is captured. Works from both the page
   // (CustomEvent "__WebGPURecorder") and a worker (postMessage).
@@ -281,8 +316,9 @@ export class WebGPURecorder {
     if (_document) {
       window.addEventListener("__WebGPURecorder", (event) => handle(event.detail));
     } else {
-      // Worker: listen on the global scope without clobbering existing handlers.
-      self.addEventListener("message", (event) => handle(event.data));
+      // Worker: recorder messages are routed through the module-level listener, which keeps them
+      // from reaching the worker's own message handlers.
+      _workerRecorderMessageHandlers.push(handle);
     }
   }
 
@@ -1416,7 +1452,7 @@ export class WebGPURecorder {
     if (_document) {
       webgpu_recorder_download_binary(buffer, filename);
     } else {
-      _postMessage({ type: "webgpu_record_download_binary", data: buffer, filename }, [buffer]);
+      _postMessage({ type: "webgpu_record_download_binary", data: buffer, filename, __webgpuRecorder: true }, [buffer]);
     }
   }
 
@@ -1449,7 +1485,7 @@ export class WebGPURecorder {
       if (_document) {
         webgpu_recorder_download_data(data, filename);
       } else {
-        _postMessage({ type: "webgpu_record_download", data, filename });
+        _postMessage({ type: "webgpu_record_download", data, filename, __webgpuRecorder: true });
       }
     }
   }
@@ -1660,10 +1696,21 @@ export class WebGPURecorder {
     this._recordCommand(true, object, method, result, args);
   }
 
+  // A context obtained from a canvas the recorder never wrapped (e.g. an OffscreenCanvas in a
+  // worker) has no id. Stateful mode keys the context's registry entry (and its configure state) by
+  // id, so register it the first time one of its methods is called.
+  _ensureContextTracked(object) {
+    if (this._stateful && object && object.__id === undefined &&
+        typeof GPUCanvasContext !== "undefined" && object instanceof GPUCanvasContext) {
+      this._wrapContext(object);
+    }
+  }
+
   _preMethodCall(object, method, args) {
     if (!this._isRecording) {
       return;
     }
+    this._ensureContextTracked(object);
     // We can"t track every change made to a mappedRange buffer since that all happens 
     // outside the scope of what WebGPU is in control of. So we keep track of all the
     // mapped buffer ranges, and when unmap is called, we record the content of their data
@@ -1716,6 +1763,7 @@ export class WebGPURecorder {
     if (!this._isRecording) {
       return;
     }
+    this._ensureContextTracked(object);
 
     // A frame "counts" only if it submitted GPU work; this lets stateful capture skip empty
     // (non-rendering) rAF ticks when choosing which frame to capture.
@@ -2011,10 +2059,13 @@ export class WebGPURecorder {
 
       this._totalData += byteLength;
       const view = new Uint8Array(heap.buffer ?? heap, byteOffset, byteLength);
+      const type = heap.constructor === ArrayBuffer ? "Uint8Array" : heap.constructor.name;
 
       for (let ai = 0; ai < this._arrayCache.length; ++ai) {
         const c = this._arrayCache[ai];
-        if (this._compareCacheData(c.array, view)) {
+        // Only share an entry with data of the same TypedArray type: replay rebuilds the data as
+        // that type, and commands like writeBuffer give their size in elements of it.
+        if (c.type === type && this._compareCacheData(c.array, view)) {
           cacheIndex = ai;
           break;
         }
@@ -2029,7 +2080,7 @@ export class WebGPURecorder {
           frame: frameIndex,
           index: this._frameDataCount[frameIndex],
           length: byteLength,
-          type: heap.constructor === ArrayBuffer ? "Uint8Array" : heap.constructor.name,
+          type,
           array: arrayCopy
         };
         this._arrayCache.push(cache);
@@ -3182,7 +3233,7 @@ Worker = new Proxy(Worker, {
     src = src.replaceAll(`<%=_webgpuBaseAddress%>`, `${_webgpuBaseAddress}`);
 
     if (self._webgpu_recorder_init) {
-      const filename = self._webgpu_recorder_init.filename;
+      const filename = self._webgpu_recorder_init.export ?? self._webgpu_recorder_init.filename;
       const frames = self._webgpu_recorder_init.frames;
       const messageRecording = self._webgpu_recorder_init.messageRecording;;
       const removeUnusedResources = self._webgpu_recorder_init.removeUnusedResources;
@@ -3227,40 +3278,36 @@ Worker = new Proxy(Worker, {
       }
     });
 
+    // Registered before any of the page's handlers (the page only gets the worker once this
+    // constructor returns), so stopImmediatePropagation keeps recorder messages from reaching the
+    // page's own message listeners and onmessage handler.
     backing.addEventListener("message", (event) => {
-      if (event.data.type === "webgpu_record_download") {
-        webgpu_recorder_download_data(event.data.data, event.data.filename);
-      } else if (event.data.type === "webgpu_record_download_binary") {
-        webgpu_recorder_download_binary(event.data.data, event.data.filename);
-      } else if (event.data.__webgpuRecorder) {
-        window.dispatchEvent(new CustomEvent("__WebGPURecorder", { detail: event.data }));
+      const data = event.data;
+      if (!_isRecorderMessage(data)) {
+        return;
+      }
+      event.stopImmediatePropagation();
+      if (data.type === "webgpu_record_download") {
+        webgpu_recorder_download_data(data.data, data.filename);
+      } else if (data.type === "webgpu_record_download_binary") {
+        webgpu_recorder_download_binary(data.data, data.filename);
+      } else if (data.__webgpuRecorder) {
+        window.dispatchEvent(new CustomEvent("__WebGPURecorder", { detail: data }));
       }
     });
 
     return new Proxy(backing, {
       get(target, prop, receiver) {
-        // Intercept event handlers to hide the inspectors messages
-        if (prop === 'addEventListener') {
-          return function () {
-            if (arguments[0] === 'message') {
-              const origHandler = arguments[1];
-              arguments[1] = function () {
-                if (!arguments[0].data.__webGPURecorder) {
-                  origHandler(...arguments);
-                }
-              };
-            }
-
-            return target.addEventListener(...arguments);
-          };
-        }
+        // Recorder messages are hidden from the page's message handlers by the recorder's own
+        // listener above (stopImmediatePropagation), so addEventListener/onmessage pass through
+        // unwrapped and removeEventListener keeps working.
 
         // Intercept worker termination and remove it from list so we don't send
         // messages to a terminated worker.
         if (prop === 'terminate') {
           return function () {
             const result = target.terminate(...arguments);
-            target.__WebGPURecorder = false;
+            target.__webgpuRecorder = false;
             return result;
           };
         }
@@ -3296,7 +3343,6 @@ export let __webgpuRecorder = null;
   if (!webgpuRecorderConfig && _document != undefined) {
     const script = _document.getElementById("__webgpu_recorder");
     if (script) {
-      initialized = true;
       const filename = script.getAttribute("filename");
       const frames = script.getAttribute("frames");
       const messageRecording = script.getAttribute("messageRecording");
