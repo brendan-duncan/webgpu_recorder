@@ -32,7 +32,10 @@ export function webgpu_recorder_download_data(data, filename) {
     const link = document.createElement("a");
     link.href = URL.createObjectURL(new Blob([data], { type: "text/html" }));
     link.download = filename;
-    link.click();
+    try { link.click(); } finally {
+      const url = link.href;
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
   } catch (e) {
   }
 }
@@ -43,7 +46,10 @@ export function webgpu_recorder_download_binary(data, filename) {
     const link = document.createElement("a");
     link.href = URL.createObjectURL(new Blob([data], { type: "application/octet-stream" }));
     link.download = filename;
-    link.click();
+    try { link.click(); } finally {
+      const url = link.href;
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
   } catch (e) {
   }
 }
@@ -125,7 +131,7 @@ export class WebGPURecorder {
     //   deps(Set<id>), destroyed, collected }.
     this._objectRegistry = new Map();
     // Ids in creation order; dependencies always precede their dependents.
-    this._creationOrder = [];
+    this._creationOrder = new Set();
     // Reverse dependency map: id -> Set<id> of objects that reference it.
     this._dependents = new Map();
     // Monotonic creation sequence counter.
@@ -180,9 +186,7 @@ export class WebGPURecorder {
     // Set once the recorder has fully detached from WebGPU (native methods/globals restored, overlay
     // removed). Guards _detach against running twice.
     this._detached = false;
-    // Canvases whose getContext we patched, kept as { canvas, getContext } so the original can be
-    // restored on detach.
-    this._wrappedCanvases = [];
+    this._contexts = new WeakSet();
 
     this._gpuWrapper = new GPUObjectWrapper(this);
     this._gpuWrapper.onPromiseResolve = this._onAsyncResolve.bind(this);
@@ -210,45 +214,24 @@ export class WebGPURecorder {
       // If the document body is available, create the status elements now,
       // which overlays information about the inspector.
       this._createOverlayElement();
-      this._wrapCanvases();
     } else if (_document) {
       // If there is a document but no body yet, wait for the DOMContentLoaded event.
       _document.addEventListener("DOMContentLoaded", () => {
         self._createOverlayElement();
-
-        const iframes = _document.getElementsByTagName("iframe");
-        if (iframes.length > 0) {
-          for (const iframe of iframes) {
-            iframe.addEventListener("load", () => {
-              iframe.contentWindow.dispatchEvent(new CustomEvent("__WebGPURecorder", {
-                detail: self._childFrameStartMessage() }));
-            });
-          }
-        }
-
-        const canvases = _document.getElementsByTagName("canvas");
-        for (const canvas of canvases) {
-          self._wrapCanvas(canvas);
-        }
       });
     }
 
-    // Capture any dynamically created canvases
     if (_document) {
-      const __createElement = document.createElement;
-      this._originalCreateElement = __createElement;
-      _document.createElement = function (type) {
-        const element = __createElement.call(_document, type);
-        if (type === "canvas") {
-          self._wrapCanvas(element);
-        } else if (type === "iframe") {
-          element.addEventListener("load", () => {
-            element.contentWindow.dispatchEvent(new CustomEvent("__WebGPURecorder", {
-              detail: self._childFrameStartMessage() }));
-          });
+      this._onFrameLoad = event => {
+        if (event.target?.nodeName !== "IFRAME") return;
+        try {
+          event.target.contentWindow?.dispatchEvent(new CustomEvent("__WebGPURecorder", {
+            detail: self._childFrameStartMessage() }));
+        } catch {
+          // Cross-origin frames are inaccessible from the parent.
         }
-        return element;
       };
+      _document.addEventListener("load", this._onFrameLoad, true);
     }
 
     // Wrap requestAnimationFrame so it can keep track of per-frame recording and know when
@@ -261,13 +244,12 @@ export class WebGPURecorder {
     requestAnimationFrame = function (cb) {
       function callback(timestamp) {
         self._frameStart(timestamp);
-        const result = cb(timestamp);
-        if (result instanceof Promise) {
-          Promise.all([result]).then(() => {
-            self._frameEnd(timestamp);
-          });
-        } else {
-          self._frameEnd(timestamp);
+        let result;
+        try {
+          result = cb(timestamp);
+        } finally {
+          if (result instanceof Promise) result.finally(() => self._frameEnd(timestamp));
+          else self._frameEnd(timestamp);
         }
       }
       return __requestAnimationFrame(callback);
@@ -407,13 +389,7 @@ export class WebGPURecorder {
     if (this._originalRequestAnimationFrame) {
       requestAnimationFrame = this._originalRequestAnimationFrame;
     }
-    if (_document && this._originalCreateElement) {
-      _document.createElement = this._originalCreateElement;
-    }
-    for (const { canvas, getContext } of this._wrappedCanvases) {
-      canvas.getContext = getContext;
-    }
-    this._wrappedCanvases.length = 0;
+    if (_document) _document.removeEventListener("load", this._onFrameLoad, true);
 
     this._removeOverlayElement();
   }
@@ -677,7 +653,7 @@ export class WebGPURecorder {
       collected: false
     };
     this._objectRegistry.set(id, entry);
-    this._creationOrder.push(id);
+    this._creationOrder.add(id);
     if (this._finalizationRegistry) {
       this._finalizationRegistry.register(object, id);
     }
@@ -723,6 +699,7 @@ export class WebGPURecorder {
     visited.add(obj);
     if (obj.__id !== undefined) {
       outSet.add(obj.__id);
+      return;
     }
     for (const key in obj) {
       const value = obj[key];
@@ -795,10 +772,11 @@ export class WebGPURecorder {
 
     this._objectRegistry.delete(id);
     this._dependents.delete(id);
-    const orderIdx = this._creationOrder.indexOf(id);
-    if (orderIdx !== -1) {
-      this._creationOrder.splice(orderIdx, 1);
-    }
+    this._creationOrder.delete(id);
+    this._unusedBuffers.delete(id);
+    this._unusedBindGroups.delete(id);
+    this._unusedTextures.delete(id);
+    this._unusedTextureViews.delete(id);
     this._removeVariable(id);
 
     // This object no longer references its dependencies; some may now be purgeable.
@@ -820,7 +798,8 @@ export class WebGPURecorder {
   // Snapshot a buffer's current contents by copying it into a mappable staging buffer, then emit a
   // writeBuffer command (filled asynchronously when the map resolves).
   _readbackBuffer(buffer) {
-    const size = buffer.size;
+    const size = buffer.size - buffer.size % 4;
+    if (size !== buffer.size) console.warn("[WebGPU Recorder] Unaligned buffer tail omitted", buffer.__id);
     if (!size) {
       return;
     }
@@ -850,21 +829,30 @@ export class WebGPURecorder {
     this._readbackObjects.push(buffer);
     this._readbackCommandObjects.push({ object: queueVar, method: "writeBuffer", result: undefined, args: `[{ "__id": "${bufVar}" }, 0, { "__data": ${cacheIndex} }]`, async: "" });
 
-    const promise = new Promise((resolve) => {
-      self._gpuWrapper.skipRecord++;
-      staging.mapAsync(GPUMapMode.READ).then(() => {
-        self._gpuWrapper.skipRecord++;
-        const range = staging.getMappedRange();
-        const data = new Uint8Array(range);
-        self._replaceDataCache(cacheIndex, data, 0, data.length);
-        staging.unmap();
-        staging.destroy();
-        self._gpuWrapper.skipRecord--;
-        resolve();
-      });
-      self._gpuWrapper.skipRecord--;
-    });
-    this._externalImageBufferPromises.push(promise);
+    this._mapSnapshot(staging, cacheIndex);
+  }
+
+  _mapSnapshot(staging, cacheIndex) {
+    const wrapper = this._gpuWrapper;
+    wrapper.skipRecord++;
+    try {
+      const ready = staging.mapAsync(GPUMapMode.READ).then(() => {
+        wrapper.skipRecord++;
+        try {
+          const data = new Uint8Array(staging.getMappedRange());
+          this._replaceDataCache(cacheIndex, data, 0, data.length);
+        } finally {
+          wrapper.skipRecord--;
+        }
+      }).catch(error => console.warn("[WebGPU Recorder] Snapshot failed", error))
+        .finally(() => {
+          wrapper.skipRecord++;
+          try { staging.destroy(); } finally { wrapper.skipRecord--; }
+        });
+      this._externalImageBufferPromises.push(ready);
+    } finally {
+      wrapper.skipRecord--;
+    }
   }
 
   // Snapshot a texture's current contents, one mip level at a time, by copying to a staging buffer
@@ -872,7 +860,7 @@ export class WebGPURecorder {
   _readbackTexture(texture) {
     const format = texture.format;
     const info = WebGPURecorder._formatInfo[format];
-    if (texture.sampleCount > 1 || !info || !info.bytesPerBlock || format.indexOf("depth") !== -1 || format.indexOf("stencil") !== -1) {
+    if (!(texture.usage & GPUTextureUsage.COPY_SRC) || texture.sampleCount > 1 || !info || !info.bytesPerBlock || format.indexOf("depth") !== -1 || format.indexOf("stencil") !== -1) {
       console.warn(`webgpu_recorder: cannot snapshot texture ${texture.__id} (format ${format}, sampleCount ${texture.sampleCount}); its contents will be uninitialized in the recording.`);
       return;
     }
@@ -914,21 +902,7 @@ export class WebGPURecorder {
       this._readbackObjects.push(texture);
       this._readbackCommandObjects.push({ object: queueVar, method: "writeTexture", result: undefined, args: `[{ "texture": { "__id": "${texVar}" }, "mipLevel": ${mip} }, { "__data": ${cacheIndex} }, { "offset": 0, "bytesPerRow": ${bytesPerRow}, "rowsPerImage": ${rowsPerImage} }, [${w}, ${h}, ${d}]]`, async: "" });
 
-      const promise = new Promise((resolve) => {
-        self._gpuWrapper.skipRecord++;
-        staging.mapAsync(GPUMapMode.READ).then(() => {
-          self._gpuWrapper.skipRecord++;
-          const range = staging.getMappedRange();
-          const data = new Uint8Array(range);
-          self._replaceDataCache(cacheIndex, data, 0, data.length);
-          staging.unmap();
-          staging.destroy();
-          self._gpuWrapper.skipRecord--;
-          resolve();
-        });
-        self._gpuWrapper.skipRecord--;
-      });
-      this._externalImageBufferPromises.push(promise);
+      this._mapSnapshot(staging, cacheIndex);
     }
   }
 
@@ -1402,19 +1376,14 @@ export class WebGPURecorder {
       const binaryData = self._buildUnifiedBinaryData();
       const exportName = self.config.exportName || "WebGpuRecord";
 
-      // Download binary if needed
-      if (wantBinary) {
-        self._downloadBinary(self._serializeBinaryContainer(binaryData), exportName + ".wgpu");
+      const downloadBinary = wantBinary && self.config.download;
+      if (downloadBinary || self.config.messageRecording) {
+        const buffer = self._serializeBinaryContainer(binaryData);
+        // A worker transfers ownership to its parent on download.
+        if (self.config.messageRecording) await self._sendRecordingMessages(buffer);
+        if (downloadBinary) self._downloadBinary(buffer, exportName + ".wgpu");
       }
-
-      // Stream the recording to any connected viewer (e.g. the inspector's recorder panel). This is
-      // independent of the output format, so a binary-only recording still updates the viewer.
-      if (self.config.messageRecording) {
-        await self._sendRecordingMessages(binaryData);
-      }
-
-      // Generate and download HTML if needed
-      if (wantHtml) {
+      if (wantHtml && self.config.download) {
         const html = await self._generateHtmlFromBinaryData(binaryData);
         self._downloadFile(html, exportName + ".html");
       }
@@ -1490,58 +1459,18 @@ export class WebGPURecorder {
     }
   }
 
-  // Stream the recording (commands + data) to a connected viewer via the messageRecording channel.
-  // Driven from the unified binary data so it runs for any output format, including binary-only.
-  // Each referenced data slot is sent as its own data-URL slice, matching the per-blob layout the
-  // viewer reconstructs when loading a .wgpu file.
-  async _sendRecordingMessages(binaryData) {
-    this._encodedData = [];
-    for (let i = 0; i < binaryData.dataTable.length; ++i) {
-      const entry = binaryData.dataTable[i];
-      if (!entry || entry.type === "" || !entry.length) {
-        continue;
-      }
-      const slice = binaryData.rawDataBlob.subarray(entry.offset, entry.offset + entry.length);
-      this._encodedData[i] = await this._encodeDataUrl(slice);
+  // Send one serialized recording in bounded chunks. FileReader yields between
+  // chunks, and a recording ID separates concurrent worker exports.
+  async _sendRecordingMessages(buffer) {
+    const recordingId = crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join("-");
+    const size = buffer.byteLength;
+    const limit = 4 * 1024 * 1024;
+    for (let offset = 0; offset < size; offset += limit) {
+      const bytes = new Uint8Array(buffer, offset, Math.min(limit, size - offset));
+      const url = await this._encodeDataUrl(bytes);
+      this._dispatchEvent({ action: "webgpu_record_binary", recordingId,
+        offset, size, chunk: url.slice(url.indexOf(",") + 1) });
     }
-
-    this._initializeCommandObjects = this._initializeCommandObjects.filter((value) => !!value);
-    let count = this._initializeCommandObjects.length;
-    for (let i = 0; i < this._frameCommandObjects.length; ++i) {
-      this._frameCommandObjects[i] = this._frameCommandObjects[i].filter((value) => !!value);
-      count += this._frameCommandObjects[i].length;
-    }
-
-    this._dispatchEvent({ action: "webgpu_record_data_count", count: this._arrayCache.length });
-
-    let index = 0;
-    let frame = -1;
-    const action = "webgpu_record_command";
-    for (let i = 0; i < this._initializeCommandObjects.length; ++i) {
-      const command = this._initializeCommandObjects[i];
-      this._dispatchEvent({ action, command, commandIndex: i, frame, index, count });
-      index++;
-    }
-
-    for (frame = 0; frame < this._frameCommandObjects.length; ++frame) {
-      const commands = this._frameCommandObjects[frame];
-      for (let j = 0; j < commands.length; ++j) {
-        const command = commands[j];
-        this._dispatchEvent({ action, command, commandIndex: j, frame, index, count });
-        index++;
-      }
-    }
-
-    {
-      const dataCount = this._arrayCache.length;
-      const dataAction = "webgpu_record_data";
-      for (let i = 0; i < dataCount; ++i) {
-        const a = this._arrayCache[i];
-        this._dispatchEvent({ action: dataAction, data: this._encodedData[i], type: a.type, size: a.length, index: i, count: dataCount });
-      }
-    }
-
-    this._encodedData.length = 0;
   }
 
   _collectObjectIds(obj, visited = new Set()) {
@@ -1559,35 +1488,6 @@ export class WebGPURecorder {
       const value = obj[key];
       if (value && typeof value === "object") {
         this._collectObjectIds(value, visited);
-      }
-    }
-  }
-
-  _wrapCanvas(c) {
-    if (c.__id) {
-      return;
-    }
-    this._registerObject(c);
-    let self = this;
-    let __getContext = c.getContext;
-    this._wrappedCanvases.push({ canvas: c, getContext: __getContext });
-    c.getContext = function (a1, a2) {
-      let ret = __getContext.call(c, a1, a2);
-      if (a1 === "webgpu") {
-        if (ret) {
-          self._wrapContext(ret);
-        }
-      }
-      return ret;
-    };
-  }
-
-  _wrapCanvases() {
-    if (_document) {
-      const canvases = _document.getElementsByTagName("canvas");
-      for (let i = 0; i < canvases.length; ++i) {
-        const c = canvases[i];
-        this._wrapCanvas(c);
       }
     }
   }
@@ -1696,12 +1596,11 @@ export class WebGPURecorder {
     this._recordCommand(true, object, method, result, args);
   }
 
-  // A context obtained from a canvas the recorder never wrapped (e.g. an OffscreenCanvas in a
-  // worker) has no id. Stateful mode keys the context's registry entry (and its configure state) by
-  // id, so register it the first time one of its methods is called.
+  // Discover WebGPU contexts on first use, including OffscreenCanvas.
   _ensureContextTracked(object) {
-    if (this._stateful && object && object.__id === undefined &&
-        typeof GPUCanvasContext !== "undefined" && object instanceof GPUCanvasContext) {
+    if (typeof GPUCanvasContext !== "undefined" && object instanceof GPUCanvasContext &&
+        !this._contexts.has(object)) {
+      this._contexts.add(object);
       this._wrapContext(object);
     }
   }
@@ -1741,10 +1640,9 @@ export class WebGPURecorder {
         this._recordCommand("", object, "__setCanvasSize", null, [object.canvas.width, object.canvas.height], true);
       }
     } else if (method === "createTexture") {
-      args[0].usage |= GPUTextureUsage.COPY_SRC;
-      // For stateful capture, also add COPY_DST so writeTexture can initialize texture contents
-      if (this._stateful) {
-        args[0].usage |= GPUTextureUsage.COPY_DST;
+      if (!(args[0].usage & 0x20)) {
+        const flags = GPUTextureUsage.COPY_SRC | (this._stateful ? GPUTextureUsage.COPY_DST : 0);
+        args[0] = { ...args[0], usage: args[0].usage | flags };
       }
     } else if (method === "createBuffer") {
       // For stateful capture, force COPY_SRC so the buffer's contents can be read back at capture
@@ -1753,7 +1651,7 @@ export class WebGPURecorder {
       if (this._stateful) {
         const usage = args[0]?.usage ?? 0;
         if (!(usage & GPUBufferUsage.MAP_READ)) {
-          args[0].usage = usage | GPUBufferUsage.COPY_SRC;
+          args[0] = { ...args[0], usage: usage | GPUBufferUsage.COPY_SRC };
         }
       }
     }
@@ -2054,8 +1952,10 @@ export class WebGPURecorder {
     const frameIndex = this._frameIndex ?? -1;
 
     if (!skipCompare) {
-      const byteOffset = (heap.byteOffset ?? 0) + ((offset ?? 0) << this._heapAccessShiftForWebGPUHeap(heap));
-      const byteLength = length === undefined ? heap.byteLength : (length << this._heapAccessShiftForWebGPUHeap(heap));
+      const stride = heap.BYTES_PER_ELEMENT ?? 1;
+      const start = (offset ?? 0) * stride;
+      const byteOffset = (heap.byteOffset ?? 0) + start;
+      const byteLength = length === undefined ? heap.byteLength - start : length * stride;
 
       this._totalData += byteLength;
       const view = new Uint8Array(heap.buffer ?? heap, byteOffset, byteLength);
@@ -2152,7 +2052,7 @@ export class WebGPURecorder {
         args[2] = { __data: offsets };
         args.length = 3;
       } else if (args.length === 3 && args[2]?.length) {
-        const buffer = args[2];
+        const buffer = Uint32Array.from(args[2]);
         const offsets = this._getDataCache(buffer, 0, buffer.length, buffer);
         args[2] = { __data: offsets };
         args.length = 3;
@@ -2202,7 +2102,7 @@ export class WebGPURecorder {
       this._unusedBuffers.delete(args[2].__id);
     } else if (method === "setVertexBuffer") {
       const buffer = args[1];
-      this._unusedBuffers.delete(buffer.__id);
+      if (buffer) this._unusedBuffers.delete(buffer.__id);
     } else if (method === "setIndexBuffer") {
       const buffer = args[0];
       this._unusedBuffers.delete(buffer.__id);
@@ -2285,7 +2185,8 @@ export class WebGPURecorder {
     if (this._isRecording) {
       if (this._frameIndex === -1) {
         this._initializeCommands.push(line);
-        this._initializeObjects.push(object);
+        // Keeping a strong reference here defeats the registry's WeakRef.
+        this._initializeObjects.push(this._stateful && object ? { __id: object.__id } : object);
       } else {
         this._currentFrameCommands.push(line);
         this._currentFrameObjects.push(object);
@@ -2338,11 +2239,8 @@ export class WebGPURecorder {
         // The context is created (getContext) before the device, but configure() references the
         // device. Move the context to the end of the creation order so its commands (getContext +
         // configure) are emitted after the device it depends on.
-        const idx = this._creationOrder.indexOf(routeObject.__id);
-        if (idx !== -1) {
-          this._creationOrder.splice(idx, 1);
-          this._creationOrder.push(routeObject.__id);
-        }
+        this._creationOrder.delete(routeObject.__id);
+        this._creationOrder.add(routeObject.__id);
       }
       _savedInit = [this._initializeCommands, this._initializeObjects, this._initializeCommandObjects];
       this._initializeCommands = entry.lines;
@@ -2390,7 +2288,9 @@ export class WebGPURecorder {
     } else {
       this._currentFrameCommandObjects.push(commandObj);
     }
-
+    // The binary container is also the source of panel previews.
+    // Only a downloaded HTML page needs a second JS version of each command.
+    if (!(result instanceof GPUDevice) && (!this.config.download || this.config.output === "binary")) skipLine = true;
     if (skipLine) {
       return;
     }
@@ -3091,10 +2991,17 @@ class GPUObjectWrapper {
 
   _wrapMethod(method, origMethod) {
     const self = this;
+    if (typeof origMethod !== "function") return origMethod;
+    const transient = !WebGPURecorder._persistentMethods.has(method) &&
+      method !== "submit" && method !== "destroy" && method !== "unmap" &&
+      method !== "getCurrentTexture";
     return function () {
       const object = this;
-
-      const args = [...arguments];
+      const recorder = self._idGenerator;
+      if (self.skipRecord || (transient && recorder._stateful && !recorder._isCapturingFrame)) {
+        return origMethod.apply(object, arguments);
+      }
+      const args = Array.prototype.slice.call(arguments);
 
       if (self.skipRecord === 0) {
         // Allow the arguments to be modified before the method is called.
@@ -3104,7 +3011,7 @@ class GPUObjectWrapper {
       }
 
       // Call the original method
-      const result = origMethod.call(object, ...args);
+      const result = origMethod.apply(object, args);
 
       // If it was an async method it will have returned a Promise
       if (self.skipRecord === 0) {
@@ -3113,16 +3020,14 @@ class GPUObjectWrapper {
           if (self.onPromise) {
             self.onPromise(object, method, args, id);
           }
-          const promise = result;
-          const wrappedPromise = new Promise((resolve) => {
-            promise.then((result) => {
-              if (self.onPromiseResolve) {
-                self.onPromiseResolve(object, method, args, id, result);
-              }
-              resolve(result);
-            });
+          return result.then(value => {
+            try {
+              self.onPromiseResolve?.(object, method, args, id, value);
+            } catch (error) {
+              console.error("[WebGPU Recorder]", error);
+            }
+            return value;
           });
-          return wrappedPromise;
         }
 
         // Otherwise it"s a synchronous method
@@ -3173,9 +3078,7 @@ function _getFixedUrl(url) {
 
 const _origFetch = fetch;
 self.fetch = function (input, init) {
-  let url = input instanceof Request ? input.url : input;
-  url = _getFixedUrl(url);
-  return _origFetch(url, init);
+  return _origFetch(input instanceof Request ? input : _getFixedUrl(input), init);
 };
 
 URL = new Proxy(URL, {
